@@ -36,18 +36,9 @@ class EmailService {
     actionText?: string;
   }) {
     return `
-      <!-- Schema.org microdata for Gmail Action / Quick Verification Card -->
-      <script type="application/ld+json">
-      {
-        "@context": "https://schema.org",
-        "@type": "EmailMessage",
-        "description": "Your Sprinkl verification code is ${code}"
-      }
-      </script>
-
-      <!-- Invisible preheader text for Gmail & Apple Mail OTP extraction -->
+      <!-- Standard Email Preheader for Gmail, Apple Mail & Outlook OTP parsing -->
       <div style="display:none; font-size:1px; line-height:1px; max-height:0px; max-width:0px; opacity:0; overflow:hidden; mso-hide:all; font-family: sans-serif;">
-        Your Sprinkl verification code is: ${code}. Valid for ${expiryMinutes} minutes.
+        Your Sprinkl verification code is ${code}. Valid for ${expiryMinutes} minutes.
       </div>
 
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #0b0f17; color: #f8fafc; padding: 40px 24px; border-radius: 16px; border: 1px solid #1e293b;">
@@ -63,28 +54,23 @@ class EmailService {
             ${description}
           </p>
           
-          <!-- Copy-ready Verification Code Container with standard verification label -->
-          <div style="margin: 24px auto; text-align: center;">
-            <p style="color: #94a3b8; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; margin: 0 0 10px 0;">
+          <!-- Canonical Verification Code Container optimized for Gmail AI / OTP extraction -->
+          <div style="margin: 28px auto; text-align: center;">
+            <p style="color: #94a3b8; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; margin: 0 0 12px 0;">
               Verification Code
             </p>
-            <div style="display: inline-block; background-color: #0b0f17; border: 2px solid #10b981; border-radius: 12px; padding: 16px 36px; user-select: all; -webkit-user-select: all;">
-              <span style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size: 36px; font-weight: 900; letter-spacing: 6px; color: #10b981; user-select: all; -webkit-user-select: all;">${code}</span>
+            <div style="display: inline-block; background-color: #0b0f17; border: 2px solid #10b981; border-radius: 12px; padding: 16px 40px; user-select: all; -webkit-user-select: all;">
+              <span style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 38px; font-weight: 900; letter-spacing: 6px; color: #10b981; user-select: all; -webkit-user-select: all; display: inline-block;">${code}</span>
             </div>
-            <div style="margin-top: 12px;">
-              <p style="color: #64748b; font-size: 12px; margin: 0;">
-                Click or tap the code to copy directly:
-              </p>
-              <div style="margin-top: 6px; display: inline-block; background-color: #1e293b; padding: 6px 14px; border-radius: 6px; border: 1px dashed #334155;">
-                <code style="color: #38bdf8; font-family: monospace; font-size: 15px; font-weight: 700; user-select: all; -webkit-user-select: all;">${code}</code>
-              </div>
-            </div>
+            <p style="color: #64748b; font-size: 12px; margin: 12px 0 0 0;">
+              This code will expire in <strong>${expiryMinutes} minutes</strong>.
+            </p>
           </div>
 
           ${
             actionUrl && actionText
               ? `
-            <div style="margin: 28px 0 16px 0;">
+            <div style="margin: 24px 0 16px 0;">
               <a href="${actionUrl}" style="background-color: #10b981; color: #022c22; font-weight: 700; font-size: 14px; text-decoration: none; padding: 14px 32px; border-radius: 10px; display: inline-block; box-shadow: 0 4px 14px rgba(16, 185, 129, 0.3);">
                 ${actionText}
               </a>
@@ -98,7 +84,7 @@ class EmailService {
           
           <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid #1e293b;">
             <p style="color: #64748b; font-size: 12px; margin: 0; line-height: 18px;">
-              This code expires in <strong>${expiryMinutes} minutes</strong>. If you did not initiate this request, please change your password immediately or contact support.
+              If you did not initiate this request, please secure your account immediately or contact support.
             </p>
           </div>
         </div>
@@ -131,9 +117,10 @@ class EmailService {
       '',
       `Verification Code: ${code}`,
       '',
+      `This code will expire in ${expiryMinutes} minutes.`,
+      '',
       actionUrl ? `Direct link: ${actionUrl}` : '',
       '',
-      `This code will expire in ${expiryMinutes} minutes.`,
       'If you did not initiate this request, please secure your account immediately.',
       '',
       '— Sprinkl (https://sprinkl.biz)',
@@ -171,7 +158,7 @@ class EmailService {
       const data = await this.resend.emails.send({
         from: this.fromEmail,
         to: email,
-        subject: `[Sprinkl] Verification code: ${otp}`,
+        subject: `Your Sprinkl verification code is ${otp}`,
         html,
         text,
       });
@@ -224,7 +211,7 @@ class EmailService {
       const data = await this.resend.emails.send({
         from: this.fromEmail,
         to: email,
-        subject: `[Sprinkl] Verification code: ${displayCode}`,
+        subject: `Verify your email: ${displayCode}`,
         html,
         text,
       });
@@ -264,7 +251,7 @@ class EmailService {
       const data = await this.resend.emails.send({
         from: this.fromEmail,
         to: email,
-        subject: `[Sprinkl] Verification code: ${otp}`,
+        subject: `Your Sprinkl password reset code is ${otp}`,
         html,
         text,
       });
