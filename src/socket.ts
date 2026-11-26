@@ -218,6 +218,17 @@ export function emitToSession(sessionId: string, event: string, data: unknown): 
 }
 
 /**
+ * Emit an event to a specific user's private room.
+ */
+export function emitToUser(userId: string, event: string, data: unknown): void {
+  try {
+    getIO().to(`user:${userId}`).emit(event, data);
+  } catch {
+    // Safe to ignore if socket is not ready
+  }
+}
+
+/**
  * Emit an event to all connected admins.
  */
 export function emitToAdmins(event: string, data: unknown): void {

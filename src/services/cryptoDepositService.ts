@@ -202,6 +202,19 @@ export class CryptoDepositService {
         `[CryptoDeposit Success] Credited gross $${amountUsdtGross} USDT (${amountUnits} units) to account ${accountDoc.email} [${cleanRef}]`
       );
 
+      // Real-time notification to user's browser socket
+      try {
+        const { emitToUser } = await import('../socket');
+        emitToUser(targetUserId.toString(), 'crypto_deposit_completed', {
+          provider,
+          providerReference: cleanRef,
+          amount: amountUsdtGross,
+          currency: 'USDT',
+        });
+      } catch (socketErr) {
+        // Socket error should never interrupt deposit processing
+      }
+
       return {
         success: true,
         credited: true,
