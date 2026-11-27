@@ -78,6 +78,7 @@ export const trackPwaInstall = async (req: AuthRequest, res: Response, next: Nex
     };
 
     if (event === 'launch') {
+      // On upsert, MongoDB initializes missing numeric fields to 0 before applying $inc -> 1
       updateDoc.$inc = { launchCount: 1 };
     } else {
       updateDoc.$setOnInsert.launchCount = 1;
@@ -86,7 +87,7 @@ export const trackPwaInstall = async (req: AuthRequest, res: Response, next: Nex
     const record = await PwaInstall.findOneAndUpdate(
       { deviceId: cleanDeviceId },
       updateDoc,
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: true, new: true, setDefaultsOnInsert: false }
     );
 
     return res.status(200).json({
