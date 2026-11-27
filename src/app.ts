@@ -11,6 +11,7 @@ import claimRoutes from './routes/claimRoutes';
 import webhookRoutes from './routes/webhookRoutes';
 import adminRoutes from './routes/adminRoutes';
 import supportRoutes from './routes/supportRoutes';
+import pwaRoutes from './routes/pwaRoutes';
 
 const app = express();
 
@@ -147,6 +148,7 @@ app.use('/api/g', claimRoutes);
 app.use('/api/webhooks', webhookRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/support', supportRoutes);
+app.use('/api/pwa', pwaRoutes);
 
 app.use(errorHandler);
 

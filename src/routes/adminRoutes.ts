@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as adminController from '../controllers/adminController';
 import * as supportController from '../controllers/supportController';
+import * as pwaController from '../controllers/pwaController';
 import { authenticateToken, requireAdmin } from '../middleware/auth';
 
 const router = Router();
@@ -46,6 +47,9 @@ router.get('/support/sessions', supportController.getAdminSupportSessions);
 router.get('/support/sessions/:sessionId', supportController.getAdminSupportSessionMessages);
 router.post('/support/sessions/:sessionId/reply', supportController.adminReplySupportSession);
 router.post('/support/sessions/:sessionId/close', supportController.closeSupportSession);
+
+// PWA App Installs Analytics
+router.get('/pwa-installs', pwaController.getAdminPwaInstalls);
 
 export default router;
 
