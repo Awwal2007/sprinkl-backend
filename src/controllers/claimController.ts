@@ -249,9 +249,9 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
     const isLocalOrPrivate = isLocalOrPrivateIp(clientIp);
 
     if (clientIp && !isLocalOrPrivate) {
-      // Allow up to 10 claims from the same public IP on a single giveaway to accommodate shared networks,
-      // while preventing automated bot scripts from draining giveaways from a single IP address.
-      const MAX_CLAIMS_PER_IP = 10;
+      // Allow up to 30 claims from the same public IP on a single giveaway to accommodate shared networks
+      // (mobile CGNAT, campus/office Wi-Fi), while 1-claim-per-deviceFingerprint & destination still apply.
+      const MAX_CLAIMS_PER_IP = 30;
       const claimsFromSameIp = await Claim.countDocuments({
         giveaway: giveaway._id,
         'meta.ipAddress': clientIp,
