@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import Giveaway from '../models/Giveaway';
+import Giveaway, { IGiveaway } from '../models/Giveaway';
 import Claim from '../models/Claim';
+import WaitlistEntry from '../models/WaitlistEntry';
 import User from '../models/User';
 import Admin from '../models/Admin';
 import flutterwaveService from '../services/flutterwaveService';
@@ -61,8 +62,29 @@ export const getPublicGiveaway = async (req: Request, res: Response, next: NextF
       }
     }
 
+    const now = new Date();
+    const isScheduled = Boolean(giveaway.startsAt && new Date(giveaway.startsAt) > now);
     const isFullyClaimed =
       giveaway.status === 'completed' || giveaway.slotsClaimed >= giveaway.totalSlots;
+
+    // Determine next available prize amount for tiered giveaways (without exposing raw queue internals)
+    let nextPrizeAmount = giveaway.amountPerRecipient;
+    let nextTierLabel: string | undefined = undefined;
+    if (giveaway.payoutMode === 'tiered' && giveaway.tiers && giveaway.tiers.length > 0) {
+      if (giveaway.freedSlots && giveaway.freedSlots.length > 0) {
+        nextPrizeAmount = giveaway.freedSlots[0].amount;
+        nextTierLabel = giveaway.freedSlots[0].tierLabel;
+      } else {
+        const nextRank = giveaway.nextRank || giveaway.slotsClaimed + 1;
+        const matchedTier = giveaway.tiers.find(
+          (t) => nextRank >= t.startRank && nextRank <= t.endRank
+        );
+        if (matchedTier) {
+          nextPrizeAmount = matchedTier.amount;
+          nextTierLabel = matchedTier.label;
+        }
+      }
+    }
 
     return res.json({
       giveaway: {
@@ -79,11 +101,18 @@ export const getPublicGiveaway = async (req: Request, res: Response, next: NextF
           }
           return resolvedChain;
         })(),
+        payoutMode: giveaway.payoutMode || 'fixed',
+        tiers: giveaway.payoutMode === 'tiered' ? giveaway.tiers || [] : [],
         amountPerRecipient: giveaway.amountPerRecipient,
+        nextPrizeAmount,
+        nextTierLabel,
         totalSlots: giveaway.totalSlots,
         slotsClaimed: giveaway.slotsClaimed,
         slotsRemaining: Math.max(0, giveaway.totalSlots - giveaway.slotsClaimed),
         status: giveaway.status,
+        startsAt: giveaway.startsAt || null,
+        isScheduled,
+        serverTime: now.toISOString(),
         isFullyClaimed,
         isCancelled: giveaway.status === 'cancelled',
         isExpired: giveaway.status === 'expired',
@@ -125,6 +154,124 @@ export const resolveBank = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
+async function parseAndValidateDestination(
+  giveaway: IGiveaway,
+  data: z.infer<typeof claimSchema>
+): Promise<{ normalizedDestination: string; destinationObj: any; error?: string }> {
+  if (giveaway.currency === 'NGN') {
+    if (!data.accountNumber || !data.bankCode) {
+      return {
+        normalizedDestination: '',
+        destinationObj: {},
+        error: 'Bank account number and bank choice are required for NGN claims',
+      };
+    }
+    if (data.accountNumber.length !== 10) {
+      return {
+        normalizedDestination: '',
+        destinationObj: {},
+        error: 'Nigerian bank account numbers must be 10 digits',
+      };
+    }
+
+    const normalizedDestination = `${data.bankCode}:${data.accountNumber.trim()}`;
+    return {
+      normalizedDestination,
+      destinationObj: {
+        bankCode: data.bankCode.trim(),
+        bankName: data.bankName || '',
+        accountNumber: data.accountNumber.trim(),
+        resolvedAccountName: data.resolvedAccountName || data.claimantName,
+        normalized: normalizedDestination,
+      },
+    };
+  }
+
+  if (giveaway.currency === 'AIRTIME') {
+    const rawPhone = (data.phoneNumber || data.claimantPhone || '').trim().replace(/[^0-9+]/g, '');
+    let cleanPhone = rawPhone;
+    if (cleanPhone.startsWith('+234')) {
+      cleanPhone = '0' + cleanPhone.slice(4);
+    } else if (cleanPhone.startsWith('234') && cleanPhone.length === 13) {
+      cleanPhone = '0' + cleanPhone.slice(3);
+    }
+
+    if (!/^0[789][01]\d{8}$/.test(cleanPhone)) {
+      return {
+        normalizedDestination: '',
+        destinationObj: {},
+        error: 'Please enter a valid 11-digit Nigerian phone number (e.g. 08012345678)',
+      };
+    }
+
+    const detected = detectCarrier(cleanPhone);
+    const chosenNetwork = (data.network?.toUpperCase() || detected || 'MTN') as
+      | 'MTN'
+      | 'AIRTEL'
+      | 'GLO'
+      | '9MOBILE';
+
+    const normalizedDestination = `AIRTIME:${cleanPhone}`;
+    return {
+      normalizedDestination,
+      destinationObj: {
+        phoneNumber: cleanPhone,
+        network: chosenNetwork,
+        normalized: normalizedDestination,
+      },
+    };
+  }
+
+  // USDT
+  const chain = (giveaway.chain as 'TRC20' | 'BEP20') || 'TRC20';
+  if (!data.walletAddress) {
+    return {
+      normalizedDestination: '',
+      destinationObj: {},
+      error: 'USDT wallet address is required',
+    };
+  }
+
+  if (!cryptoService.validateAddress(data.walletAddress, chain)) {
+    return {
+      normalizedDestination: '',
+      destinationObj: {},
+      error: `This giveaway pays out on ${chain}. The provided address is not a valid ${chain} USDT address. ${
+        chain === 'BEP20'
+          ? 'Address must be a valid 42-character Binance Smart Chain (BEP-20) address starting with "0x".'
+          : 'Address must be a valid 34-character TRON (TRC-20) address starting with "T".'
+      }`,
+    };
+  }
+
+  const isContract = await cryptoService.isContractAddress(data.walletAddress, chain);
+  if (isContract) {
+    console.warn(
+      `[claimController] Notice: Address ${data.walletAddress} (${chain}) is a smart contract / exchange proxy address.`
+    );
+  }
+
+  const normalizedDestination = cryptoService.normalizeAddress(data.walletAddress, chain);
+  return {
+    normalizedDestination,
+    destinationObj: {
+      chain,
+      walletAddress: data.walletAddress.trim(),
+      normalized: normalizedDestination,
+    },
+  };
+}
+
+function resolveTierForRank(giveaway: IGiveaway, rank: number): { amount: number; tierLabel?: string } {
+  if (giveaway.payoutMode === 'tiered' && giveaway.tiers && giveaway.tiers.length > 0) {
+    const matched = giveaway.tiers.find((t) => rank >= t.startRank && rank <= t.endRank);
+    if (matched) {
+      return { amount: matched.amount, tierLabel: matched.label };
+    }
+  }
+  return { amount: giveaway.amountPerRecipient };
+}
+
 export const submitClaim = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const data = claimSchema.parse(req.body);
@@ -135,85 +282,32 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
       return res.status(404).json({ error: 'Active giveaway not found' });
     }
 
-    if (giveaway.slotsClaimed >= giveaway.totalSlots) {
-      return res.status(400).json({ error: 'All slots for this giveaway have been claimed!' });
+    // Enforce Giveaway Scheduling lock
+    if (giveaway.startsAt && new Date(giveaway.startsAt) > new Date()) {
+      return res.status(403).json({
+        error: 'This giveaway has not started yet. Check back when the countdown ends!',
+        code: 'GIVEAWAY_NOT_STARTED',
+        startsAt: giveaway.startsAt,
+      });
     }
 
-    let normalizedDestination = '';
-    let destinationObj: any = {};
+    if (giveaway.expiresAt && new Date() > new Date(giveaway.expiresAt)) {
+      giveaway.status = 'expired';
+      await giveaway.save();
+      return res.status(400).json({ error: 'This giveaway has expired.' });
+    }
 
-    if (giveaway.currency === 'NGN') {
-      if (!data.accountNumber || !data.bankCode) {
-        return res
-          .status(400)
-          .json({ error: 'Bank account number and bank choice are required for NGN claims' });
-      }
-      if (data.accountNumber.length !== 10) {
-        return res.status(400).json({ error: 'Nigerian bank account numbers must be 10 digits' });
-      }
+    if (giveaway.slotsClaimed >= giveaway.totalSlots) {
+      return res.status(400).json({
+        error: 'All slots for this giveaway have been claimed!',
+        code: 'SLOTS_FULL',
+      });
+    }
 
-      normalizedDestination = `${data.bankCode}:${data.accountNumber.trim()}`;
-      destinationObj = {
-        bankCode: data.bankCode.trim(),
-        bankName: data.bankName || '',
-        accountNumber: data.accountNumber.trim(),
-        resolvedAccountName: data.resolvedAccountName || data.claimantName,
-        normalized: normalizedDestination,
-      };
-    } else if (giveaway.currency === 'AIRTIME') {
-      const rawPhone = (data.phoneNumber || data.claimantPhone || '').trim().replace(/[^0-9+]/g, '');
-      let cleanPhone = rawPhone;
-      if (cleanPhone.startsWith('+234')) {
-        cleanPhone = '0' + cleanPhone.slice(4);
-      } else if (cleanPhone.startsWith('234') && cleanPhone.length === 13) {
-        cleanPhone = '0' + cleanPhone.slice(3);
-      }
-
-      if (!/^0[789][01]\d{8}$/.test(cleanPhone)) {
-        return res.status(400).json({
-          error: 'Please enter a valid 11-digit Nigerian phone number (e.g. 08012345678)',
-        });
-      }
-
-      const detected = detectCarrier(cleanPhone);
-      const chosenNetwork = (data.network?.toUpperCase() || detected || 'MTN') as 'MTN' | 'AIRTEL' | 'GLO' | '9MOBILE';
-
-      normalizedDestination = `AIRTIME:${cleanPhone}`;
-      destinationObj = {
-        phoneNumber: cleanPhone,
-        network: chosenNetwork,
-        normalized: normalizedDestination,
-      };
-    } else if (giveaway.currency === 'USDT') {
-      // The blockchain network is determined by the giveaway settings, not claimant choice
-      const chain = (giveaway.chain as 'TRC20' | 'BEP20') || 'TRC20';
-      console.log(`[submitClaim] Giveaway ${giveaway._id} USDT chain from DB: "${giveaway.chain}" → using: "${chain}"`);
-      if (!data.walletAddress) {
-        return res.status(400).json({ error: 'USDT wallet address is required' });
-      }
-
-      if (!cryptoService.validateAddress(data.walletAddress, chain)) {
-        return res.status(400).json({
-          error: `This giveaway pays out on ${chain}. The provided address is not a valid ${chain} USDT address. ${
-            chain === 'BEP20'
-              ? 'Address must be a valid 42-character Binance Smart Chain (BEP-20) address starting with "0x".'
-              : 'Address must be a valid 34-character TRON (TRC-20) address starting with "T".'
-          }`,
-        });
-      }
-
-      // Log notice if destination address has contract bytecode / exchange proxy
-      const isContract = await cryptoService.isContractAddress(data.walletAddress, chain);
-      if (isContract) {
-        console.warn(`[submitClaim] Notice: Address ${data.walletAddress} (${chain}) is a smart contract / exchange proxy address.`);
-      }
-
-      normalizedDestination = cryptoService.normalizeAddress(data.walletAddress, chain);
-      destinationObj = {
-        chain,
-        walletAddress: data.walletAddress.trim(),
-        normalized: normalizedDestination,
-      };
+    const { normalizedDestination, destinationObj, error: destError } =
+      await parseAndValidateDestination(giveaway, data);
+    if (destError) {
+      return res.status(400).json({ error: destError });
     }
 
     // 1. Check duplicate claim by destination (bank account, phone number, or wallet address)
@@ -278,19 +372,82 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
       }
     }
 
-    const updatedGiveaway = await Giveaway.findOneAndUpdate(
-      { _id: giveaway._id, status: 'active', slotsClaimed: { $lt: giveaway.totalSlots } },
-      { $inc: { slotsClaimed: 1 } },
-      { new: true }
-    );
+    // Atomic slot allocation (supports both fixed and tiered giveaways with freedSlot recovery)
+    let assignedRank = 1;
+    let assignedAmount = giveaway.amountPerRecipient;
+    let assignedTierLabel: string | undefined = undefined;
+    let allocatedFromFreedSlot = false;
+    let newSlotsClaimed = 0;
 
-    if (!updatedGiveaway) {
-      return res
-        .status(400)
-        .json({ error: 'Sorry! The last slot was just taken by another claimant.' });
+    if (giveaway.payoutMode === 'tiered') {
+      // First attempt to claim a previously freed slot (from an earlier failed transfer)
+      const prevWithFreed = await Giveaway.findOneAndUpdate(
+        {
+          _id: giveaway._id,
+          status: 'active',
+          'freedSlots.0': { $exists: true },
+          slotsClaimed: { $lt: giveaway.totalSlots },
+        },
+        {
+          $pop: { freedSlots: -1 },
+          $inc: { slotsClaimed: 1 },
+        },
+        { new: false }
+      );
+
+      if (prevWithFreed && prevWithFreed.freedSlots && prevWithFreed.freedSlots.length > 0) {
+        const freed = prevWithFreed.freedSlots[0];
+        assignedRank = freed.rank;
+        assignedAmount = freed.amount;
+        assignedTierLabel = freed.tierLabel;
+        allocatedFromFreedSlot = true;
+        newSlotsClaimed = prevWithFreed.slotsClaimed + 1;
+      } else {
+        // Allocate the next sequential rank
+        const prevDoc = await Giveaway.findOneAndUpdate(
+          {
+            _id: giveaway._id,
+            status: 'active',
+            slotsClaimed: { $lt: giveaway.totalSlots },
+            nextRank: { $lte: giveaway.totalSlots },
+          },
+          { $inc: { slotsClaimed: 1, nextRank: 1 } },
+          { new: false }
+        );
+
+        if (!prevDoc) {
+          return res.status(400).json({
+            error: 'Sorry! The last slot was just taken by another claimant.',
+            code: 'SLOTS_FULL',
+          });
+        }
+
+        assignedRank = prevDoc.nextRank || prevDoc.slotsClaimed + 1;
+        const resolved = resolveTierForRank(giveaway, assignedRank);
+        assignedAmount = resolved.amount;
+        assignedTierLabel = resolved.tierLabel;
+        newSlotsClaimed = prevDoc.slotsClaimed + 1;
+      }
+    } else {
+      const updatedGiveaway = await Giveaway.findOneAndUpdate(
+        { _id: giveaway._id, status: 'active', slotsClaimed: { $lt: giveaway.totalSlots } },
+        { $inc: { slotsClaimed: 1 } },
+        { new: true }
+      );
+
+      if (!updatedGiveaway) {
+        return res.status(400).json({
+          error: 'Sorry! The last slot was just taken by another claimant.',
+          code: 'SLOTS_FULL',
+        });
+      }
+
+      assignedRank = updatedGiveaway.slotsClaimed;
+      assignedAmount = giveaway.amountPerRecipient;
+      newSlotsClaimed = updatedGiveaway.slotsClaimed;
     }
 
-    if (updatedGiveaway.slotsClaimed >= updatedGiveaway.totalSlots) {
+    if (newSlotsClaimed >= giveaway.totalSlots) {
       await Giveaway.findByIdAndUpdate(giveaway._id, { status: 'completed' });
     }
 
@@ -314,7 +471,9 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
         },
         currency: giveaway.currency,
         destination: destinationObj,
-        amount: giveaway.amountPerRecipient,
+        amount: assignedAmount,
+        slotRank: assignedRank,
+        tierLabel: assignedTierLabel,
         status: 'pending',
         idempotencyKey,
         meta: {
@@ -327,7 +486,31 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
 
       await claim.save();
     } catch (dbErr: any) {
-      await Giveaway.findByIdAndUpdate(giveaway._id, { $inc: { slotsClaimed: -1 } });
+      // Roll back the slot allocation cleanly
+      if (giveaway.payoutMode === 'tiered') {
+        if (allocatedFromFreedSlot) {
+          await Giveaway.findByIdAndUpdate(giveaway._id, {
+            $inc: { slotsClaimed: -1 },
+            $push: {
+              freedSlots: { rank: assignedRank, amount: assignedAmount, tierLabel: assignedTierLabel },
+            },
+            $set: { status: 'active' },
+          });
+        } else {
+          await Giveaway.findByIdAndUpdate(giveaway._id, {
+            $inc: { slotsClaimed: -1 },
+            $push: {
+              freedSlots: { rank: assignedRank, amount: assignedAmount, tierLabel: assignedTierLabel },
+            },
+            $set: { status: 'active' },
+          });
+        }
+      } else {
+        await Giveaway.findByIdAndUpdate(giveaway._id, {
+          $inc: { slotsClaimed: -1 },
+          $set: { status: 'active' },
+        });
+      }
 
       if (dbErr.code === 11000) {
         return res.status(409).json({
@@ -347,6 +530,9 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
         status: claim.status,
         amount: claim.amount,
         currency: claim.currency,
+        slotRank: claim.slotRank,
+        tierLabel: claim.tierLabel,
+        claimantName: claim.claimantName,
         idempotencyKey: claim.idempotencyKey,
         successMessage: giveaway.settings?.successMessage || 'Thank you for participating!',
       },
@@ -354,6 +540,139 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
   } catch (err: any) {
     if (err.name === 'ZodError') {
       return res.status(400).json({ error: err.errors[0].message });
+    }
+    next(err);
+  }
+};
+
+export const joinWaitlist = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = claimSchema.parse(req.body);
+    const slug = req.params.slug;
+
+    const giveaway = await Giveaway.findOne({ slug });
+    if (!giveaway) {
+      return res.status(404).json({ error: 'Giveaway not found' });
+    }
+
+    if (giveaway.status === 'cancelled' || giveaway.status === 'expired') {
+      return res.status(400).json({ error: 'This giveaway is no longer accepting entries.' });
+    }
+
+    if (giveaway.expiresAt && new Date() > new Date(giveaway.expiresAt)) {
+      return res.status(400).json({ error: 'This giveaway has expired.' });
+    }
+
+    if (giveaway.startsAt && new Date(giveaway.startsAt) > new Date()) {
+      return res.status(403).json({
+        error: 'This giveaway has not started yet. Check back when the countdown ends!',
+      });
+    }
+
+    // Only allow joining waitlist when slots are full
+    if (giveaway.status !== 'completed' && giveaway.slotsClaimed < giveaway.totalSlots) {
+      return res.status(400).json({
+        error: 'Slots are still open! You can claim directly right now.',
+        code: 'SLOTS_AVAILABLE',
+      });
+    }
+
+    const { normalizedDestination, destinationObj, error: destError } =
+      await parseAndValidateDestination(giveaway, data);
+    if (destError) {
+      return res.status(400).json({ error: destError });
+    }
+
+    // Prevent joining waitlist if already claimed
+    const existingClaim = await Claim.findOne({
+      giveaway: giveaway._id,
+      'destination.normalized': normalizedDestination,
+      status: { $in: ['pending', 'processing', 'paid'] },
+    });
+    if (existingClaim) {
+      return res.status(409).json({
+        error: 'You have already claimed this giveaway!',
+      });
+    }
+
+    // Prevent duplicate waitlist entry by destination
+    const existingWaitlist = await WaitlistEntry.findOne({
+      giveaway: giveaway._id,
+      'destination.normalized': normalizedDestination,
+    });
+    if (existingWaitlist) {
+      return res.status(409).json({
+        error: 'Your details are already on standby for this giveaway.',
+      });
+    }
+
+    // Prevent duplicate waitlist entry by device fingerprint
+    if (data.deviceFingerprint) {
+      const existingByDevice = await WaitlistEntry.findOne({
+        giveaway: giveaway._id,
+        'meta.deviceFingerprint': data.deviceFingerprint,
+      });
+      if (existingByDevice) {
+        return res.status(409).json({
+          error: 'This device is already registered on standby for this giveaway.',
+        });
+      }
+    }
+
+    if (giveaway.settings?.restrictFirstTimeClaimantsOnly) {
+      const previousClaim = await Claim.findOne({
+        'destination.normalized': normalizedDestination,
+        status: { $in: ['paid', 'processing', 'pending'] },
+      });
+      if (previousClaim) {
+        return res.status(400).json({
+          error:
+            'This host restricted claims to first-time platform users only. Your account/wallet has claimed before.',
+        });
+      }
+    }
+
+    const clientIp = getClientIp(req);
+
+    await WaitlistEntry.create({
+      giveaway: giveaway._id,
+      claimantName:
+        data.claimantName ||
+        data.resolvedAccountName ||
+        (giveaway.currency === 'AIRTIME'
+          ? `${destinationObj.network || 'VTU'} (${destinationObj.phoneNumber})`
+          : data.walletAddress
+          ? `${data.chain || 'USDT'} Claimant`
+          : 'Sprinkl Claimant'),
+      claimantContact: {
+        email: data.claimantEmail || '',
+        phone: data.claimantPhone || '',
+      },
+      currency: giveaway.currency,
+      destination: destinationObj,
+      status: 'waiting',
+      meta: {
+        ipAddress: clientIp || req.ip || '',
+        userAgent: req.get('user-agent'),
+        deviceFingerprint: data.deviceFingerprint || '',
+        captchaVerified: true,
+      },
+    });
+
+    // Note: Intentionally do NOT expose queue position or waitlist count to users
+    return res.status(201).json({
+      message:
+        'Standby registered! If a payout slot opens up, your reward will be processed automatically.',
+      waitlisted: true,
+    });
+  } catch (err: any) {
+    if (err.name === 'ZodError') {
+      return res.status(400).json({ error: err.errors[0].message });
+    }
+    if (err.code === 11000) {
+      return res.status(409).json({
+        error: 'Your details are already on standby for this giveaway.',
+      });
     }
     next(err);
   }
@@ -372,6 +691,13 @@ export const getClaimStatus = async (req: Request, res: Response, next: NextFunc
         status: claim.status,
         amount: claim.amount,
         currency: claim.currency,
+        slotRank: claim.slotRank,
+        tierLabel: claim.tierLabel,
+        claimantName: claim.claimantName,
+        destination:
+          claim.currency === 'AIRTIME'
+            ? { phoneNumber: claim.destination?.phoneNumber, network: claim.destination?.network }
+            : undefined,
         payoutReference: claim.payoutReference,
         failureReason: claim.failureReason,
         createdAt: claim.createdAt,

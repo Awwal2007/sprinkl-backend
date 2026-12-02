@@ -2,6 +2,7 @@ import { Router } from 'express';
 import * as adminController from '../controllers/adminController';
 import * as supportController from '../controllers/supportController';
 import * as pwaController from '../controllers/pwaController';
+import * as feedbackController from '../controllers/feedbackController';
 import { authenticateToken, requireAdmin } from '../middleware/auth';
 
 const router = Router();
@@ -50,6 +51,11 @@ router.post('/support/sessions/:sessionId/close', supportController.closeSupport
 
 // PWA App Installs Analytics
 router.get('/pwa-installs', pwaController.getAdminPwaInstalls);
+
+// Claimant Feedback & Testimonials Moderation
+router.get('/feedback', feedbackController.getAdminFeedbacks);
+router.patch('/feedback/:id/status', feedbackController.updateFeedbackStatus);
+router.delete('/feedback/:id', feedbackController.deleteFeedback);
 
 export default router;
 

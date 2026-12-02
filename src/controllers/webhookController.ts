@@ -9,6 +9,7 @@ import LedgerEntry from '../models/LedgerEntry';
 import LedgerService from '../services/ledgerService';
 import NowPaymentsService from '../services/nowpaymentsService';
 import CryptoDepositService from '../services/cryptoDepositService';
+import WaitlistService from '../services/waitlistService';
 
 export const handleFlutterwaveWebhook = async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -145,16 +146,40 @@ export const handleFlutterwaveWebhook = async (req: Request, res: Response, next
             }
             await claim.save();
 
-            // Restore the giveaway slot and deduct from distributed stats
+            // Silently promote next waitlisted user if available; otherwise restore the slot
             if (giveaway) {
-              await Giveaway.findByIdAndUpdate(giveaway._id, {
-                $inc: {
-                  slotsClaimed: -1,
-                  'stats.failedClaimAttempts': 1,
-                  'stats.totalDistributed': -claim.amount,
-                },
-                $set: { status: 'active' },
-              });
+              const promotedFromWaitlist = await WaitlistService.promoteNextForFailedSlot(
+                giveaway._id,
+                claim
+              );
+
+              if (promotedFromWaitlist) {
+                await Giveaway.findByIdAndUpdate(giveaway._id, {
+                  $inc: {
+                    'stats.failedClaimAttempts': 1,
+                    'stats.totalDistributed': -claim.amount,
+                  },
+                });
+              } else {
+                const restoreUpdate: any = {
+                  $inc: {
+                    slotsClaimed: -1,
+                    'stats.failedClaimAttempts': 1,
+                    'stats.totalDistributed': -claim.amount,
+                  },
+                  $set: { status: 'active' },
+                };
+                if (giveaway.payoutMode === 'tiered' && claim.slotRank) {
+                  restoreUpdate.$push = {
+                    freedSlots: {
+                      rank: claim.slotRank,
+                      amount: claim.amount,
+                      tierLabel: claim.tierLabel,
+                    },
+                  };
+                }
+                await Giveaway.findByIdAndUpdate(giveaway._id, restoreUpdate);
+              }
             }
 
             // Write a failed ledger entry for the host's history

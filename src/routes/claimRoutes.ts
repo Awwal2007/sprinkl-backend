@@ -8,6 +8,7 @@ router.get('/:slug', claimController.getPublicGiveaway);
 router.get('/:slug/banks', claimController.getBanks);
 router.post('/:slug/resolve-bank', claimController.resolveBank);
 router.post('/:slug/claim', claimNetworkLimiter, claimLimiter, claimController.submitClaim);
+router.post('/:slug/waitlist', claimNetworkLimiter, claimLimiter, claimController.joinWaitlist);
 router.get('/:slug/claim/:claimId/status', claimController.getClaimStatus);
 
 export default router;

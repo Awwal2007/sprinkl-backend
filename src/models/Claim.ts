@@ -38,6 +38,9 @@ export interface IClaim extends Document {
   currency: 'NGN' | 'USDT' | 'AIRTIME';
   destination: IClaimDestination;
   amount: number;
+  slotRank?: number;
+  tierLabel?: string;
+  promotedFromWaitlist?: boolean;
   status: ClaimStatus;
   idempotencyKey: string;
   payoutReference?: string;
@@ -75,6 +78,9 @@ const claimSchema = new Schema<IClaim>(
     },
 
     amount: { type: Number, required: true },
+    slotRank: { type: Number, min: 1 },
+    tierLabel: { type: String, trim: true, maxlength: 60 },
+    promotedFromWaitlist: { type: Boolean, default: false },
 
     status: {
       type: String,

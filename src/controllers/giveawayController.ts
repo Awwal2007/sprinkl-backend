@@ -10,15 +10,24 @@ import LedgerService from '../services/ledgerService';
 import WalletAccount from '../models/WalletAccount';
 import { AuthRequest } from '../middleware/auth';
 
+const tierInputSchema = z.object({
+  label: z.string().trim().min(1).max(60).optional(),
+  slots: z.number().int().min(1),
+  amount: z.number().positive(),
+});
+
 const createGiveawaySchema = z.object({
   title: z.string().min(3).max(120),
   description: z.string().max(2000).optional(),
   coverImageUrl: z.string().optional(),
   currency: z.enum(['NGN', 'USDT', 'AIRTIME']),
   chain: z.enum(['TRC20', 'BEP20']).optional(),
-  amountPerRecipient: z.number().positive(),
-  totalSlots: z.number().int().min(1),
-  expiresAt: z.string().optional(),
+  payoutMode: z.enum(['fixed', 'tiered']).optional().default('fixed'),
+  tiers: z.array(tierInputSchema).min(1).max(10).optional(),
+  amountPerRecipient: z.number().positive().optional(),
+  totalSlots: z.number().int().min(1).optional(),
+  startsAt: z.string().nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
   settings: z
     .object({
       restrictFirstTimeClaimantsOnly: z.boolean().default(false),
@@ -28,6 +37,26 @@ const createGiveawaySchema = z.object({
     .optional(),
 });
 
+const formatOrdinal = (n: number): string => {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1:
+      return `${n}st`;
+    case 2:
+      return `${n}nd`;
+    case 3:
+      return `${n}rd`;
+    default:
+      return `${n}th`;
+  }
+};
+
+const defaultTierLabel = (startRank: number, endRank: number): string => {
+  if (startRank === endRank) return `${formatOrdinal(startRank)} Place`;
+  return `${formatOrdinal(startRank)}–${formatOrdinal(endRank)} Place`;
+};
+
 export const createGiveaway = async (req: AuthRequest, res: Response, next: NextFunction) => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -36,40 +65,120 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
     const data = createGiveawaySchema.parse(req.body);
     const userId = req.user!._id;
 
-    let amountPerRecipientSmallest = 0;
-    if (data.currency === 'NGN' || data.currency === 'AIRTIME') {
-      amountPerRecipientSmallest = Math.round(data.amountPerRecipient * 100);
-    } else {
-      amountPerRecipientSmallest = Math.round(data.amountPerRecipient * 1000000);
+    // Validate optional scheduled start time
+    let parsedStartsAt: Date | null = null;
+    if (data.startsAt) {
+      const dt = new Date(data.startsAt);
+      if (isNaN(dt.getTime())) {
+        await session.abortTransaction();
+        return res.status(400).json({ error: 'Invalid scheduled start date/time.' });
+      }
+      // Allow scheduling at least 30 seconds in the future (or treat past dates as invalid)
+      if (dt.getTime() <= Date.now() + 30_000) {
+        await session.abortTransaction();
+        return res.status(400).json({
+          error: 'Scheduled start time must be in the future (at least 1 minute from now).',
+        });
+      }
+      parsedStartsAt = dt;
     }
 
-    // A. Minimum Amount Per Winner Check
-    // Admins have a lower floor (₦100 NGN / $0.10 USDT) for testing & flexibility. Airtime min is ₦50.
+    const parsedExpiresAt = data.expiresAt ? new Date(data.expiresAt) : null;
+    if (parsedExpiresAt && isNaN(parsedExpiresAt.getTime())) {
+      await session.abortTransaction();
+      return res.status(400).json({ error: 'Invalid expiry date/time.' });
+    }
+    if (parsedStartsAt && parsedExpiresAt && parsedExpiresAt <= parsedStartsAt) {
+      await session.abortTransaction();
+      return res.status(400).json({ error: 'Expiry time must be after the scheduled start time.' });
+    }
+
     const isAdmin = Boolean(req.admin);
     const ngnMin = isAdmin ? 100 : 300;
     const usdtMin = isAdmin ? 0.1 : 0.2;
+    const factor = data.currency === 'USDT' ? 1000000 : 100;
 
-    if (data.currency === 'AIRTIME' && data.amountPerRecipient < 50) {
-      await session.abortTransaction();
-      return res.status(400).json({
-        error: 'Minimum airtime payout per recipient is ₦50.',
-      });
-    }
-    if (data.currency === 'NGN' && data.amountPerRecipient < ngnMin) {
-      await session.abortTransaction();
-      return res.status(400).json({
-        error: isAdmin
+    const validateMinAmount = (amt: number): string | null => {
+      if (data.currency === 'AIRTIME' && amt < 50) {
+        return 'Minimum airtime payout per recipient is ₦50.';
+      }
+      if (data.currency === 'NGN' && amt < ngnMin) {
+        return isAdmin
           ? 'Minimum payout per winner is ₦100 NGN (admin mode).'
-          : 'Minimum payout per winner is ₦300 NGN.',
-      });
-    }
-    if (data.currency === 'USDT' && data.amountPerRecipient < usdtMin) {
-      await session.abortTransaction();
-      return res.status(400).json({
-        error: isAdmin
+          : 'Minimum payout per winner is ₦300 NGN.';
+      }
+      if (data.currency === 'USDT' && amt < usdtMin) {
+        return isAdmin
           ? 'Minimum payout per winner is $0.10 USDT (admin mode).'
-          : 'Minimum payout per winner is $0.20 USDT to cover blockchain transfer gas.',
-      });
+          : 'Minimum payout per winner is $0.20 USDT to cover blockchain transfer gas.';
+      }
+      return null;
+    };
+
+    const payoutMode: 'fixed' | 'tiered' = data.payoutMode === 'tiered' ? 'tiered' : 'fixed';
+    let totalSlots = 0;
+    let giftPoolSmallest = 0;
+    let amountPerRecipientSmallest = 0;
+    let normalizedTiers: Array<{
+      label: string;
+      startRank: number;
+      endRank: number;
+      slots: number;
+      amount: number;
+    }> = [];
+
+    if (payoutMode === 'tiered') {
+      if (!data.tiers || data.tiers.length === 0) {
+        await session.abortTransaction();
+        return res.status(400).json({ error: 'Please add at least one prize tier.' });
+      }
+
+      let cursorRank = 1;
+      for (const tier of data.tiers) {
+        const minErr = validateMinAmount(tier.amount);
+        if (minErr) {
+          await session.abortTransaction();
+          return res.status(400).json({ error: minErr });
+        }
+
+        const amountSmallest = Math.round(tier.amount * factor);
+        const startRank = cursorRank;
+        const endRank = cursorRank + tier.slots - 1;
+        cursorRank = endRank + 1;
+
+        normalizedTiers.push({
+          label: tier.label?.trim() || defaultTierLabel(startRank, endRank),
+          startRank,
+          endRank,
+          slots: tier.slots,
+          amount: amountSmallest,
+        });
+
+        totalSlots += tier.slots;
+        giftPoolSmallest += amountSmallest * tier.slots;
+      }
+
+      // Store the top tier amount in amountPerRecipient for summary display compatibility
+      amountPerRecipientSmallest = normalizedTiers[0].amount;
+    } else {
+      if (!data.amountPerRecipient || data.amountPerRecipient <= 0) {
+        await session.abortTransaction();
+        return res.status(400).json({ error: 'Please enter a valid amount per recipient.' });
+      }
+      if (!data.totalSlots || data.totalSlots < 1) {
+        await session.abortTransaction();
+        return res.status(400).json({ error: 'Please enter at least 1 winner slot.' });
+      }
+
+      const minErr = validateMinAmount(data.amountPerRecipient);
+      if (minErr) {
+        await session.abortTransaction();
+        return res.status(400).json({ error: minErr });
+      }
+
+      amountPerRecipientSmallest = Math.round(data.amountPerRecipient * factor);
+      totalSlots = data.totalSlots;
+      giftPoolSmallest = amountPerRecipientSmallest * totalSlots;
     }
 
     // B. Platform Fee & Whale Tier Logic
@@ -82,8 +191,6 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
     }).session(session);
     const isPromo = pastGiveawaysCount < 3;
     let feeRate = isPromo ? 0.025 : 0.05;
-
-    const giftPoolSmallest = amountPerRecipientSmallest * data.totalSlots;
     let minFee = 0;
     let maxFee = Infinity;
     let isWhaleTier = false;
@@ -189,12 +296,17 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
       slug,
       currency: data.currency,
       chain: data.currency === 'USDT' ? (data.chain || 'TRC20') : null,
+      payoutMode,
+      tiers: payoutMode === 'tiered' ? normalizedTiers : [],
       amountPerRecipient: amountPerRecipientSmallest,
-      totalSlots: data.totalSlots,
+      totalSlots,
+      nextRank: 1,
+      freedSlots: [],
       totalReservedAmount: giftPoolSmallest,
       platformFee,
       status: 'active',
-      expiresAt: data.expiresAt ? new Date(data.expiresAt) : null,
+      startsAt: parsedStartsAt,
+      expiresAt: parsedExpiresAt,
       settings: {
         ...(data.settings || {}),
         // Only super admins can enforce platform-wide first-time claimant restriction
@@ -207,14 +319,18 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
     await session.commitTransaction();
 
     return res.status(201).json({
-      message: 'Giveaway created successfully',
+      message: parsedStartsAt
+        ? 'Scheduled giveaway created successfully'
+        : 'Giveaway created successfully',
       giveaway: {
         id: giveaway._id,
         slug: giveaway.slug,
         title: giveaway.title,
         currency: giveaway.currency,
         chain: giveaway.chain,
-        amountPerRecipient: data.amountPerRecipient,
+        payoutMode: giveaway.payoutMode,
+        tiers: giveaway.tiers,
+        amountPerRecipient: amountPerRecipientSmallest / factor,
         totalSlots: giveaway.totalSlots,
         totalReservedAmount: giveaway.totalReservedAmount,
         platformFee: giveaway.platformFee,
@@ -222,6 +338,8 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
         isPromo,
         isWhaleTier,
         status: giveaway.status,
+        startsAt: giveaway.startsAt,
+        isScheduled: Boolean(giveaway.startsAt && giveaway.startsAt > new Date()),
         publicUrl: `${process.env.DOMAIN || 'https://sprinkl.biz'}/g/${giveaway.slug}`,
       },
     });
@@ -260,12 +378,12 @@ export const getHostGiveawayById = async (req: AuthRequest, res: Response, next:
       .sort({ createdAt: -1 })
       .limit(100);
 
-    // Calculate actual distributed amount strictly from successfully paid claims
-    const paidClaimsCount = await Claim.countDocuments({
-      giveaway: giveaway._id,
-      status: 'paid',
-    });
-    const actualDistributed = paidClaimsCount * giveaway.amountPerRecipient;
+    // Calculate actual distributed amount strictly from successfully paid claims (works for both fixed & tiered)
+    const paidAgg = await Claim.aggregate([
+      { $match: { giveaway: giveaway._id, status: 'paid' } },
+      { $group: { _id: null, total: { $sum: '$amount' } } },
+    ]);
+    const actualDistributed = paidAgg[0]?.total || 0;
 
     if (!giveaway.stats) {
       giveaway.stats = { totalDistributed: actualDistributed, failedClaimAttempts: 0 };
@@ -343,13 +461,14 @@ export const transferGiveawayFundsToMainWallet = async (req: AuthRequest, res: R
       return res.status(400).json({ error: 'Unspent funds for this cancelled giveaway have already been transferred.' });
     }
 
-    // Count paid claims
-    const paidClaimsCount = await Claim.countDocuments({
-      giveaway: giveaway._id,
-      status: 'paid',
-    }).session(session);
+    // Sum actual disbursed amount from paid claims (accurate for both fixed and tiered giveaways)
+    const paidAgg = await Claim.aggregate([
+      { $match: { giveaway: giveaway._id, status: 'paid' } },
+      { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
+    ]).session(session);
 
-    const amountDisbursed = paidClaimsCount * giveaway.amountPerRecipient;
+    const amountDisbursed = paidAgg[0]?.total || 0;
+    const paidClaimsCount = paidAgg[0]?.count || 0;
     const theoreticalUnspent = Math.max(0, giveaway.totalReservedAmount - amountDisbursed);
 
     const walletCurrency = giveaway.currency === 'AIRTIME' ? 'NGN' : giveaway.currency;
@@ -362,7 +481,7 @@ export const transferGiveawayFundsToMainWallet = async (req: AuthRequest, res: R
     const unspentAmount = Math.min(theoreticalUnspent, actualReserved);
 
     if (unspentAmount > 0) {
-      const unclaimedSlots = Math.round(unspentAmount / giveaway.amountPerRecipient);
+      const unclaimedSlots = Math.max(0, giveaway.totalSlots - paidClaimsCount);
       await LedgerService.releaseReservedFunds(
         {
           userId: req.user!._id,

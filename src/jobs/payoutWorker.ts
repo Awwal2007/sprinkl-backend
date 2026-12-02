@@ -5,6 +5,7 @@ import LedgerEntry from '../models/LedgerEntry';
 import LedgerService from '../services/ledgerService';
 import flutterwaveService from '../services/flutterwaveService';
 import cryptoService from '../services/cryptoService';
+import WaitlistService from '../services/waitlistService';
 
 export class PayoutWorker {
   static async processPayout(claimId: string) {
@@ -175,11 +176,32 @@ export class PayoutWorker {
       }
       await claim.save();
 
-      // Return the slot to the giveaway so 1 slot is NOT permanently lost
-      await Giveaway.findByIdAndUpdate(giveaway._id, {
-        $inc: { slotsClaimed: -1, 'stats.failedClaimAttempts': 1 },
-        $set: { status: 'active' },
-      });
+      // Silently auto-promote next waitlisted claimant if one is waiting; otherwise return the slot
+      const promotedFromWaitlist = await WaitlistService.promoteNextForFailedSlot(
+        giveaway._id,
+        claim
+      );
+
+      if (promotedFromWaitlist) {
+        await Giveaway.findByIdAndUpdate(giveaway._id, {
+          $inc: { 'stats.failedClaimAttempts': 1 },
+        });
+      } else {
+        const restoreUpdate: any = {
+          $inc: { slotsClaimed: -1, 'stats.failedClaimAttempts': 1 },
+          $set: { status: 'active' },
+        };
+        if (giveaway.payoutMode === 'tiered' && claim.slotRank) {
+          restoreUpdate.$push = {
+            freedSlots: {
+              rank: claim.slotRank,
+              amount: claim.amount,
+              tierLabel: claim.tierLabel,
+            },
+          };
+        }
+        await Giveaway.findByIdAndUpdate(giveaway._id, restoreUpdate);
+      }
 
       // Record a failed ledger entry for transparency in host ledger history
       try {
