@@ -1,9 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import PushSubscription from '../models/PushSubscription';
 import User from '../models/User';
-import Admin from '../models/Admin';
 import PushService from '../services/pushService';
 import EmailService from '../services/emailService';
 import { AuthRequest } from '../middleware/auth';
@@ -29,36 +27,6 @@ const announcementSchema = z.object({
 });
 
 /**
- * Helper to optionally extract user/admin identity from Bearer token without failing guests
- */
-async function resolveOptionalActor(req: Request): Promise<{ userId: any; role: 'user' | 'admin' | 'guest' }> {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return { userId: null, role: 'guest' };
-    }
-    const token = authHeader.slice(7).trim();
-    const secret = process.env.JWT_SECRET;
-    if (!token || !secret) return { userId: null, role: 'guest' };
-
-    const decoded: any = jwt.verify(token, secret);
-    const id = decoded?.userId || decoded?.id || decoded?._id;
-    if (!id) return { userId: null, role: 'guest' };
-
-    const admin = await Admin.findById(id).select('_id');
-    if (admin) return { userId: admin._id, role: 'admin' };
-
-    const user = await User.findById(id).select('_id role');
-    if (user) {
-      return { userId: user._id, role: (user as any).role === 'admin' ? 'admin' : 'user' };
-    }
-  } catch {
-    // Ignore expired/invalid tokens for public subscription
-  }
-  return { userId: null, role: 'guest' };
-}
-
-/**
  * GET /api/push/vapid-public-key
  */
 export const getVapidPublicKey = (req: Request, res: Response) => {
@@ -72,20 +40,29 @@ export const getVapidPublicKey = (req: Request, res: Response) => {
 /**
  * POST /api/push/subscribe
  * Saves or updates a browser / PWA push subscription.
+ * Uses optionalAuth middleware (JWT_ACCESS_SECRET) so logged-in users & admins are linked automatically.
  */
-export const subscribePush = async (req: Request, res: Response, next: NextFunction) => {
+export const subscribePush = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const data = subscribeSchema.parse(req.body);
-    const actor = await resolveOptionalActor(req);
+
+    const actorId = req.admin?._id || req.user?._id || null;
+    const actorRole: 'user' | 'admin' | 'guest' = req.admin
+      ? 'admin'
+      : req.user
+      ? (req.user as any).role === 'admin'
+        ? 'admin'
+        : 'user'
+      : 'guest';
 
     const update: any = {
       keys: data.keys,
       userAgent: (req.get('user-agent') || '').slice(0, 300),
       lastUsedAt: new Date(),
     };
-    if (actor.userId) {
-      update.user = actor.userId;
-      update.role = actor.role;
+    if (actorId) {
+      update.user = actorId;
+      update.role = actorRole;
     }
 
     await PushSubscription.findOneAndUpdate(
@@ -94,7 +71,7 @@ export const subscribePush = async (req: Request, res: Response, next: NextFunct
         $set: update,
         $setOnInsert: {
           endpoint: data.endpoint,
-          ...(!actor.userId ? { user: null, role: 'guest' } : {}),
+          ...(!actorId ? { user: null, role: 'guest' } : {}),
         },
       },
       { upsert: true, new: true }
@@ -102,6 +79,8 @@ export const subscribePush = async (req: Request, res: Response, next: NextFunct
 
     return res.status(201).json({
       success: true,
+      role: actorRole,
+      linked: Boolean(actorId),
       message: 'Push notifications enabled for this device!',
     });
   } catch (err: any) {
