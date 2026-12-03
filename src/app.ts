@@ -13,6 +13,7 @@ import adminRoutes from './routes/adminRoutes';
 import supportRoutes from './routes/supportRoutes';
 import pwaRoutes from './routes/pwaRoutes';
 import feedbackRoutes from './routes/feedbackRoutes';
+import pushRoutes from './routes/pushRoutes';
 
 const app = express();
 
@@ -151,6 +152,7 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/support', supportRoutes);
 app.use('/api/pwa', pwaRoutes);
 app.use('/api/feedback', feedbackRoutes);
+app.use('/api/push', pushRoutes);
 
 app.use(errorHandler);
 

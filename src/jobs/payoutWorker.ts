@@ -6,6 +6,7 @@ import LedgerService from '../services/ledgerService';
 import flutterwaveService from '../services/flutterwaveService';
 import cryptoService from '../services/cryptoService';
 import WaitlistService from '../services/waitlistService';
+import PushService from '../services/pushService';
 
 export class PayoutWorker {
   static async processPayout(claimId: string) {
@@ -151,6 +152,12 @@ export class PayoutWorker {
 
       if (giveaway.slotsClaimed >= giveaway.totalSlots) {
         await Giveaway.findByIdAndUpdate(giveaway._id, { status: 'completed' });
+        PushService.sendToUser(hostId, {
+          title: 'Giveaway 100% Claimed!',
+          body: `All ${giveaway.totalSlots} slots for "${giveaway.title}" have been claimed and paid.`,
+          url: `/dashboard/giveaway/${giveaway._id}`,
+          tag: `giveaway-completed-${giveaway._id}`,
+        }).catch(() => {});
       }
 
       console.log(`[PayoutWorker] Claim ${claimId} successfully paid to ${beneficiaryName}! Ref: ${payoutRef}`);

@@ -584,6 +584,124 @@ class EmailService {
       return { success: false, error: err.message };
     }
   }
+
+  /**
+   * Branded Feature / Product Update Announcement Email (uses rgb(249,249,249) light theme)
+   */
+  async sendFeatureAnnouncementEmail(params: {
+    email: string;
+    fullName?: string;
+    subject: string;
+    headline: string;
+    badge?: string;
+    body: string;
+    highlights?: string[];
+    ctaText?: string;
+    ctaUrl?: string;
+  }) {
+    const domain = process.env.DOMAIN || 'https://www.sprinkl.biz';
+    const safeName = (params.fullName || 'there').split(' ')[0];
+    const badgeText = params.badge?.trim() || "What's New on Sprinkl";
+    const ctaText = params.ctaText?.trim() || 'Explore New Features';
+    const rawCtaUrl = params.ctaUrl?.trim() || '/dashboard/create';
+    const ctaUrl = rawCtaUrl.startsWith('http') ? rawCtaUrl : `${domain}${rawCtaUrl.startsWith('/') ? '' : '/'}${rawCtaUrl}`;
+
+    const escapeHtml = (str: string) =>
+      str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const bodyParagraphsHtml = params.body
+      .split(/\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map(
+        (line) =>
+          `<p style="color: #111111; font-size: 14px; line-height: 23px; margin: 0 0 14px 0;">${escapeHtml(line)}</p>`
+      )
+      .join('');
+
+    const highlightsList = (params.highlights || []).map((h) => h.trim()).filter(Boolean);
+    const highlightsHtml =
+      highlightsList.length > 0
+        ? `
+          <div style="background-color: rgb(249, 249, 249); border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px 20px; margin: 20px 0 24px 0;">
+            <p style="color: #059669; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; margin: 0 0 12px 0;">
+              Highlights Included
+            </p>
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width: 100%;">
+              ${highlightsList
+                .map(
+                  (item) => `
+                  <tr>
+                    <td style="vertical-align: top; width: 20px; padding: 4px 8px 4px 0; color: #059669; font-weight: 800; font-size: 14px;">&#10003;</td>
+                    <td style="vertical-align: top; padding: 4px 0; color: #111111; font-size: 13px; line-height: 20px; font-weight: 500;">${escapeHtml(item)}</td>
+                  </tr>`
+                )
+                .join('')}
+            </table>
+          </div>
+        `
+        : '';
+
+    const html = `
+      <div style="display:none; font-size:1px; line-height:1px; max-height:0px; max-width:0px; opacity:0; overflow:hidden; mso-hide:all;">
+        ${escapeHtml(params.headline)} — ${escapeHtml(params.body.slice(0, 120))}
+      </div>
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: rgb(249, 249, 249); padding: 40px 20px; color: #111111;">
+        <div style="max-width: 560px; margin: 0 auto;">
+          ${this.renderEmailHeader('Product Update')}
+
+          <div style="background-color: #ffffff; border: 1px solid #e5e7eb; border-radius: 16px; padding: 32px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.04);">
+            <div style="margin-bottom: 16px;">
+              <span style="display: inline-block; background-color: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.7px; padding: 5px 12px; border-radius: 999px;">
+                ${escapeHtml(badgeText)}
+              </span>
+            </div>
+
+            <h2 style="color: #000000; font-size: 22px; font-weight: 800; line-height: 30px; margin: 0 0 14px 0; letter-spacing: -0.3px;">
+              ${escapeHtml(params.headline)}
+            </h2>
+
+            <p style="color: #3f3f46; font-size: 14px; line-height: 22px; margin: 0 0 16px 0;">
+              Hi <strong style="color: #000000;">${escapeHtml(safeName)}</strong>,
+            </p>
+
+            ${bodyParagraphsHtml}
+            ${highlightsHtml}
+
+            <div style="text-align: center; margin-top: 24px;">
+              <a href="${ctaUrl}" target="_blank" style="background-color: #10b981; color: #ffffff; font-weight: 800; font-size: 14px; text-decoration: none; padding: 14px 30px; border-radius: 12px; display: inline-block; letter-spacing: 0.1px;">
+                ${escapeHtml(ctaText)} &rarr;
+              </a>
+            </div>
+          </div>
+
+          ${this.renderEmailFooter()}
+        </div>
+      </div>
+    `;
+
+    if (!this.resend) {
+      console.log(`[EmailService Dev Mock] Feature announcement to ${params.email}: "${params.subject}"`);
+      return { success: true, mock: true };
+    }
+
+    try {
+      const data = await this.resend.emails.send({
+        from: this.fromEmail,
+        to: params.email,
+        subject: params.subject,
+        html,
+      });
+      return { success: true, data };
+    } catch (err: any) {
+      console.error(`[EmailService Feature Announcement Error] (${params.email}):`, err.message);
+      return { success: false, error: err.message };
+    }
+  }
 }
 
 export default new EmailService();

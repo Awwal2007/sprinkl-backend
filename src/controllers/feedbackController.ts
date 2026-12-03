@@ -3,6 +3,7 @@ import { z } from 'zod';
 import Feedback from '../models/Feedback';
 import Claim from '../models/Claim';
 import Giveaway from '../models/Giveaway';
+import PushService from '../services/pushService';
 import { AuthRequest } from '../middleware/auth';
 
 const submitFeedbackSchema = z.object({
@@ -63,6 +64,14 @@ export const submitClaimFeedback = async (req: Request, res: Response, next: Nex
       status: 'pending',
       featured: false,
     });
+
+    // Notify admins via Web Push / PWA that a new winner testimony is awaiting review
+    PushService.sendToAdmins({
+      title: `New ${data.rating}★ Winner Feedback`,
+      body: `${data.authorName}: "${data.message.slice(0, 100)}${data.message.length > 100 ? '...' : ''}"`,
+      url: '/admin?tab=testimonials',
+      tag: `feedback-${feedback._id}`,
+    }).catch(() => {});
 
     return res.status(201).json({
       message: 'Thank you for your feedback! It will appear on Sprinkl once reviewed by our team.',

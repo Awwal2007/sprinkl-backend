@@ -3,6 +3,7 @@ import * as adminController from '../controllers/adminController';
 import * as supportController from '../controllers/supportController';
 import * as pwaController from '../controllers/pwaController';
 import * as feedbackController from '../controllers/feedbackController';
+import * as pushController from '../controllers/pushController';
 import { authenticateToken, requireAdmin } from '../middleware/auth';
 
 const router = Router();
@@ -56,6 +57,10 @@ router.get('/pwa-installs', pwaController.getAdminPwaInstalls);
 router.get('/feedback', feedbackController.getAdminFeedbacks);
 router.patch('/feedback/:id/status', feedbackController.updateFeedbackStatus);
 router.delete('/feedback/:id', feedbackController.deleteFeedback);
+
+// Web Push (PWA) & New Feature Email Announcements
+router.get('/push/stats', pushController.getAdminPushStats);
+router.post('/announcements/send', pushController.sendFeatureAnnouncement);
 
 export default router;
 
