@@ -93,7 +93,7 @@ export const setupNgnDva = async (req: AuthRequest, res: Response, next: NextFun
 
 export const initializeFlutterwaveDeposit = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    const { amountNaira } = req.body;
+    const { amountNaira, returnPath } = req.body;
     const amount = parseFloat(amountNaira);
     if (!amount || amount < 1000) {
       return res.status(400).json({ error: 'Minimum deposit is ₦1,000.' });
@@ -107,6 +107,15 @@ export const initializeFlutterwaveDeposit = async (req: AuthRequest, res: Respon
       return res.status(500).json({ error: 'Flutterwave gateway not configured.' });
     }
 
+    // Safely validate optional returnPath (e.g. '/dashboard/create') so user lands back on their draft giveaway
+    let safeReturnPath = '/dashboard';
+    if (typeof returnPath === 'string') {
+      const trimmed = returnPath.trim().split('?')[0].split('#')[0];
+      if (trimmed.startsWith('/dashboard') && !trimmed.startsWith('//')) {
+        safeReturnPath = trimmed;
+      }
+    }
+
     const axios = (await import('axios')).default;
     const flwRes = await axios.post(
       'https://api.flutterwave.com/v3/payments',
@@ -114,7 +123,7 @@ export const initializeFlutterwaveDeposit = async (req: AuthRequest, res: Respon
         tx_ref: txRef,
         amount,
         currency: 'NGN',
-        redirect_url: `${process.env.DOMAIN || 'https://sprinkl.biz'}/dashboard?funded=true`,
+        redirect_url: `${process.env.DOMAIN || 'https://sprinkl.biz'}${safeReturnPath}?funded=true`,
         customer: {
           email: user.email,
           name: user.fullName,

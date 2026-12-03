@@ -10,6 +10,8 @@ import LedgerService from '../services/ledgerService';
 import NowPaymentsService from '../services/nowpaymentsService';
 import CryptoDepositService from '../services/cryptoDepositService';
 import WaitlistService from '../services/waitlistService';
+import PushService from '../services/pushService';
+import { emitToUser } from '../socket';
 
 export const handleFlutterwaveWebhook = async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -76,6 +78,19 @@ export const handleFlutterwaveWebhook = async (req: Request, res: Response, next
             referenceType: 'FlutterwaveTransaction',
             referenceId: tx._id,
           });
+
+          emitToUser(String(user._id), 'wallet_updated', {
+            currency: 'NGN',
+            amount: amountKobo,
+            reference: ref,
+          });
+
+          PushService.sendToUser(user._id, {
+            title: 'Wallet Funded!',
+            body: `₦${Number(amount).toLocaleString()} has been credited to your Sprinkl wallet.`,
+            url: '/dashboard',
+            tag: `deposit-${ref}`,
+          }).catch(() => {});
 
           console.log(`[Flutterwave Webhook] Credited ₦${amount} to user ${user.email} (ref: ${ref})`);
         }
@@ -278,6 +293,12 @@ export const handlePaystackWebhook = async (req: Request, res: Response, next: N
             amount,
             referenceType: 'PaystackTransaction',
             referenceId: tx._id,
+          });
+
+          emitToUser(String(user._id), 'wallet_updated', {
+            currency: 'NGN',
+            amount,
+            reference,
           });
         }
       }
