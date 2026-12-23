@@ -37,7 +37,9 @@ export interface IClaim extends Document {
   };
   currency: 'NGN' | 'USDT' | 'AIRTIME';
   destination: IClaimDestination;
-  amount: number;
+  amount: number; // Gross prize slot amount debited from host's reserved pool
+  transferFee?: number; // Sending/transfer fee deducted from receiver payout
+  netAmount?: number; // Actual net amount dispatched to receiver (amount - transferFee)
   slotRank?: number;
   tierLabel?: string;
   promotedFromWaitlist?: boolean;
@@ -78,6 +80,8 @@ const claimSchema = new Schema<IClaim>(
     },
 
     amount: { type: Number, required: true },
+    transferFee: { type: Number, default: 0, min: 0 },
+    netAmount: { type: Number, min: 0 },
     slotRank: { type: Number, min: 1 },
     tierLabel: { type: String, trim: true, maxlength: 60 },
     promotedFromWaitlist: { type: Boolean, default: false },
@@ -107,7 +111,17 @@ const claimSchema = new Schema<IClaim>(
 
 claimSchema.index({ giveaway: 1, 'destination.normalized': 1 }, { unique: true });
 claimSchema.index({ giveaway: 1, 'meta.ipAddress': 1 });
-claimSchema.index({ giveaway: 1, 'meta.deviceFingerprint': 1 });
+// Enforce 1 active/paid claim per physical device fingerprint per giveaway at the DB engine level
+claimSchema.index(
+  { giveaway: 1, 'meta.deviceFingerprint': 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      'meta.deviceFingerprint': { $type: 'string', $gt: '' },
+      status: { $in: ['pending', 'processing', 'paid'] },
+    },
+  }
+);
 claimSchema.index({ 'destination.normalized': 1, status: 1 });
 
 export default model<IClaim>('Claim', claimSchema);

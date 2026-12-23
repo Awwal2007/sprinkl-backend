@@ -7,25 +7,46 @@ import flutterwaveService from '../services/flutterwaveService';
 import cryptoService from '../services/cryptoService';
 import WaitlistService from '../services/waitlistService';
 import PushService from '../services/pushService';
+import { calculateTransferFee } from '../config/fees';
 
 export class PayoutWorker {
   static async processPayout(claimId: string) {
-    const claim = await Claim.findById(claimId).populate('giveaway');
+    // Atomic claim lock: strictly ONE worker can transition pending -> processing.
+    // Prevents duplicate payouts if processPayout is ever invoked concurrently for the same claim.
+    const claim = await Claim.findOneAndUpdate(
+      { _id: claimId, status: 'pending' },
+      { $set: { status: 'processing' } },
+      { new: true }
+    ).populate('giveaway');
+
     if (!claim) {
-      console.error(`[PayoutWorker] Claim not found: ${claimId}`);
+      const existing = await Claim.findById(claimId).select('status');
+      if (!existing) {
+        console.error(`[PayoutWorker] Claim not found: ${claimId}`);
+      } else {
+        console.log(`[PayoutWorker] Claim ${claimId} already in status "${existing.status}", skipping duplicate execution.`);
+      }
       return;
     }
 
-    if (claim.status === 'paid') {
-      console.log(`[PayoutWorker] Claim ${claimId} already paid, skipping.`);
-      return claim;
-    }
-
-    claim.status = 'processing';
-    await claim.save();
-
     const giveaway: any = claim.giveaway;
     const hostId = giveaway.host;
+
+    // Resolve exact net payout amount (receiver pays sending/transfer fee; host escrow debits gross claim.amount)
+    const chainForFee = (claim.destination?.chain || giveaway.chain || (claim.currency === 'USDT' ? 'TRC20' : null)) as
+      | 'TRC20'
+      | 'BEP20'
+      | null;
+    const feeBreakdown =
+      typeof claim.netAmount === 'number' && claim.netAmount > 0
+        ? {
+            grossAmount: claim.amount,
+            transferFee: claim.transferFee ?? Math.max(0, claim.amount - claim.netAmount),
+            netAmount: claim.netAmount,
+          }
+        : calculateTransferFee(claim.amount, claim.currency, chainForFee);
+
+    const netDispatchAmount = feeBreakdown.netAmount;
 
     try {
       let payoutRef: string | undefined = undefined;
@@ -35,7 +56,7 @@ export class PayoutWorker {
       if (claim.currency === 'NGN') {
         providerName = 'flutterwave';
         const res = await flutterwaveService.initiateTransfer({
-          amountKobo: claim.amount,
+          amountKobo: netDispatchAmount,
           bankCode: claim.destination.bankCode || '',
           accountNumber: claim.destination.accountNumber || '',
           accountName: claim.destination.resolvedAccountName || claim.claimantName,
@@ -47,7 +68,7 @@ export class PayoutWorker {
         rawResponse = res;
       } else if (claim.currency === 'AIRTIME') {
         providerName = 'flutterwave';
-        const amountNaira = Math.round(claim.amount / 100);
+        const amountNaira = Math.round(netDispatchAmount / 100);
         const res = await flutterwaveService.sendAirtimePayout({
           phoneNumber: claim.destination.phoneNumber || '',
           amountNaira,
@@ -61,7 +82,7 @@ export class PayoutWorker {
         const chain = (claim.destination?.chain || giveaway.chain || 'TRC20') as 'TRC20' | 'BEP20';
         const res = await cryptoService.sendUsdtPayout({
           destinationAddress: claim.destination?.walletAddress || '',
-          amountUsdtInteger: claim.amount,
+          amountUsdtInteger: netDispatchAmount,
           chain,
           reference: claim.idempotencyKey,
         });
@@ -122,6 +143,18 @@ export class PayoutWorker {
           : claim.destination?.bankName || claim.destination?.chain || 'N/A';
 
       const ledgerCurrency = claim.currency === 'AIRTIME' ? 'NGN' : claim.currency;
+      const feeNote =
+        feeBreakdown.transferFee > 0
+          ? ` (Net sent: ${
+              claim.currency === 'USDT'
+                ? `$${(netDispatchAmount / 1000000).toFixed(2)} USDT`
+                : `₦${(netDispatchAmount / 100).toLocaleString()}`
+            }, transfer fee: ${
+              claim.currency === 'USDT'
+                ? `$${(feeBreakdown.transferFee / 1000000).toFixed(2)}`
+                : `₦${(feeBreakdown.transferFee / 100).toLocaleString()}`
+            })`
+          : '';
       await LedgerService.debitPayout({
         userId: hostId,
         currency: ledgerCurrency,
@@ -131,7 +164,7 @@ export class PayoutWorker {
         beneficiaryAccount,
         beneficiaryBank,
         status: 'paid',
-        note: `Payout for "${giveaway.title}"`,
+        note: `Payout for "${giveaway.title}"${feeNote}`,
       });
 
       await Transaction.create({
@@ -141,7 +174,7 @@ export class PayoutWorker {
         providerReference: payoutRef || claim.idempotencyKey,
         direction: 'outbound',
         currency: claim.currency,
-        amount: claim.amount,
+        amount: netDispatchAmount,
         status: 'success',
         rawPayload: rawResponse,
       });
@@ -207,7 +240,16 @@ export class PayoutWorker {
             },
           };
         }
-        await Giveaway.findByIdAndUpdate(giveaway._id, restoreUpdate);
+        // Only reopen if giveaway is still active/completed (never resurrect cancelled or expired giveaways)
+        const restored = await Giveaway.findOneAndUpdate(
+          { _id: giveaway._id, status: { $in: ['active', 'completed'] }, slotsClaimed: { $gt: 0 } },
+          restoreUpdate
+        );
+        if (!restored) {
+          await Giveaway.findByIdAndUpdate(giveaway._id, {
+            $inc: { 'stats.failedClaimAttempts': 1 },
+          });
+        }
       }
 
       // Record a failed ledger entry for transparency in host ledger history

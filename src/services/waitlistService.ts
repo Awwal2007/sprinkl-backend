@@ -3,6 +3,7 @@ import Giveaway from '../models/Giveaway';
 import Claim, { IClaim } from '../models/Claim';
 import WaitlistEntry from '../models/WaitlistEntry';
 import PayoutWorker from '../jobs/payoutWorker';
+import { calculateTransferFee } from '../config/fees';
 
 /**
  * Silent Waitlist / Queue Auto-Promotion Service.
@@ -54,6 +55,11 @@ export class WaitlistService {
         }
 
         const idempotencyKey = `CLAIM_WL_${giveaway._id}_${nextEntry.destination.normalized}_${Date.now()}`;
+        const feeBreakdown = calculateTransferFee(
+          failedClaim.amount,
+          giveaway.currency,
+          (giveaway.chain as 'TRC20' | 'BEP20') || (giveaway.currency === 'USDT' ? 'TRC20' : null)
+        );
 
         try {
           const promotedClaim = new Claim({
@@ -62,7 +68,9 @@ export class WaitlistService {
             claimantContact: nextEntry.claimantContact,
             currency: giveaway.currency,
             destination: nextEntry.destination,
-            amount: failedClaim.amount,
+            amount: feeBreakdown.grossAmount,
+            transferFee: feeBreakdown.transferFee,
+            netAmount: feeBreakdown.netAmount,
             slotRank: failedClaim.slotRank,
             tierLabel: failedClaim.tierLabel,
             promotedFromWaitlist: true,

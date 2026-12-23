@@ -4,6 +4,7 @@ import * as supportController from '../controllers/supportController';
 import * as pwaController from '../controllers/pwaController';
 import * as feedbackController from '../controllers/feedbackController';
 import * as pushController from '../controllers/pushController';
+import * as adminCardPaymentController from '../controllers/adminCardPaymentController';
 import { authenticateToken, requireAdmin } from '../middleware/auth';
 
 const router = Router();
@@ -61,6 +62,12 @@ router.delete('/feedback/:id', feedbackController.deleteFeedback);
 // Web Push (PWA) & New Feature Email Announcements
 router.get('/push/stats', pushController.getAdminPushStats);
 router.post('/announcements/send', pushController.sendFeatureAnnouncement);
+
+// Admin-Only Direct USD Card Payment (Flutterwave v3 /v3/charges?type=card)
+router.post('/card-payment/charge', adminCardPaymentController.initiateAdminCardCharge);
+router.post('/card-payment/validate', adminCardPaymentController.validateAdminCardOtp);
+router.post('/card-payment/verify', adminCardPaymentController.verifyAdminCardPayment);
+router.get('/card-payment/history', adminCardPaymentController.getAdminCardPaymentHistory);
 
 export default router;
 

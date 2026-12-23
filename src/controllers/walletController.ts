@@ -25,7 +25,7 @@ export const getWallet = async (req: AuthRequest, res: Response, next: NextFunct
     });
     const isPromo = giveawayCount < 3;
     const remainingPromoCount = Math.max(0, 3 - giveawayCount);
-    const feePercentage = isPromo ? 2.5 : 5.0;
+    const feePercentage = isPromo ? 1.0 : 2.0;
 
     const ledgerHistory = await LedgerEntry.find({ user: userId })
       .sort({ createdAt: -1 })

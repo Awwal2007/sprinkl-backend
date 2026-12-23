@@ -152,20 +152,28 @@ export const handleFlutterwaveWebhook = async (req: Request, res: Response, next
             }
           }
         } else if (status === 'FAILED') {
-          // Only process the failure if the claim isn't already marked failed
-          if (claim.status !== 'failed') {
-            claim.status = 'failed';
-            claim.failureReason = complete_message || 'Transfer disbursement failed on Flutterwave';
-            if (claim.destination && claim.destination.normalized) {
-              claim.destination.normalized = `FAILED_${Date.now()}_${claim.destination.normalized}`;
-            }
-            await claim.save();
+          // Atomic status transition: guarantees duplicate Flutterwave FAILED webhooks can NEVER restore a slot twice
+          const failedNormalized = claim.destination?.normalized
+            ? `FAILED_${Date.now()}_${claim.destination.normalized}`
+            : undefined;
+          const lockedFailedClaim = await Claim.findOneAndUpdate(
+            { _id: claim._id, status: { $ne: 'failed' } },
+            {
+              $set: {
+                status: 'failed',
+                failureReason: complete_message || 'Transfer disbursement failed on Flutterwave',
+                ...(failedNormalized ? { 'destination.normalized': failedNormalized } : {}),
+              },
+            },
+            { new: true }
+          );
 
+          if (lockedFailedClaim) {
             // Silently promote next waitlisted user if available; otherwise restore the slot
             if (giveaway) {
               const promotedFromWaitlist = await WaitlistService.promoteNextForFailedSlot(
                 giveaway._id,
-                claim
+                lockedFailedClaim
               );
 
               if (promotedFromWaitlist) {
@@ -193,7 +201,19 @@ export const handleFlutterwaveWebhook = async (req: Request, res: Response, next
                     },
                   };
                 }
-                await Giveaway.findByIdAndUpdate(giveaway._id, restoreUpdate);
+                // Never resurrect cancelled or expired giveaways
+                const restored = await Giveaway.findOneAndUpdate(
+                  { _id: giveaway._id, status: { $in: ['active', 'completed'] }, slotsClaimed: { $gt: 0 } },
+                  restoreUpdate
+                );
+                if (!restored) {
+                  await Giveaway.findByIdAndUpdate(giveaway._id, {
+                    $inc: {
+                      'stats.failedClaimAttempts': 1,
+                      'stats.totalDistributed': -claim.amount,
+                    },
+                  });
+                }
               }
             }
 

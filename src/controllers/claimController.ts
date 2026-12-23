@@ -9,6 +9,7 @@ import flutterwaveService from '../services/flutterwaveService';
 import cryptoService from '../services/cryptoService';
 import PayoutWorker from '../jobs/payoutWorker';
 import { getClientIp, isLocalOrPrivateIp } from '../utils/ipHelper';
+import { calculateTransferFee } from '../config/fees';
 
 export { getClientIp, isLocalOrPrivateIp };
 
@@ -86,6 +87,22 @@ export const getPublicGiveaway = async (req: Request, res: Response, next: NextF
       }
     }
 
+    const resolvedChain = giveaway.chain || (giveaway.currency === 'USDT' ? 'TRC20' : null);
+    const nextFeeInfo = calculateTransferFee(nextPrizeAmount, giveaway.currency, resolvedChain);
+
+    const enrichedTiers =
+      giveaway.payoutMode === 'tiered' && giveaway.tiers
+        ? giveaway.tiers.map((t: any) => {
+            const plain = typeof t.toObject === 'function' ? t.toObject() : t;
+            const feeInfo = calculateTransferFee(plain.amount, giveaway.currency, resolvedChain);
+            return {
+              ...plain,
+              transferFee: feeInfo.transferFee,
+              netAmount: feeInfo.netAmount,
+            };
+          })
+        : [];
+
     return res.json({
       giveaway: {
         id: giveaway._id,
@@ -95,16 +112,17 @@ export const getPublicGiveaway = async (req: Request, res: Response, next: NextF
         coverImageUrl: giveaway.coverImageUrl,
         currency: giveaway.currency,
         chain: (() => {
-          const resolvedChain = giveaway.chain || (giveaway.currency === 'USDT' ? 'TRC20' : null);
           if (giveaway.currency === 'USDT') {
             console.log(`[getPublicGiveaway] Giveaway ${giveaway._id} (${giveaway.slug}) USDT chain from DB: "${giveaway.chain}" → resolved: "${resolvedChain}"`);
           }
           return resolvedChain;
         })(),
         payoutMode: giveaway.payoutMode || 'fixed',
-        tiers: giveaway.payoutMode === 'tiered' ? giveaway.tiers || [] : [],
+        tiers: enrichedTiers,
         amountPerRecipient: giveaway.amountPerRecipient,
         nextPrizeAmount,
+        nextTransferFee: nextFeeInfo.transferFee,
+        nextNetAmount: nextFeeInfo.netAmount,
         nextTierLabel,
         totalSlots: giveaway.totalSlots,
         slotsClaimed: giveaway.slotsClaimed,
@@ -372,19 +390,28 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
       }
     }
 
-    // Atomic slot allocation (supports both fixed and tiered giveaways with freedSlot recovery)
+    // Atomic slot allocation (MongoDB document-level write lock guarantees that if 2+ requests arrive
+    // at the exact same millisecond when 1 slot remains, strictly ONE succeeds and all others get SLOTS_FULL).
     let assignedRank = 1;
     let assignedAmount = giveaway.amountPerRecipient;
     let assignedTierLabel: string | undefined = undefined;
-    let allocatedFromFreedSlot = false;
     let newSlotsClaimed = 0;
 
+    const nowDate = new Date();
+    const atomicTimeGuard = {
+      $and: [
+        { $or: [{ startsAt: null }, { startsAt: { $exists: false } }, { startsAt: { $lte: nowDate } }] },
+        { $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: nowDate } }] },
+      ],
+    };
+
     if (giveaway.payoutMode === 'tiered') {
-      // First attempt to claim a previously freed slot (from an earlier failed transfer)
+      // First attempt to atomically pop a previously freed slot (from an earlier failed transfer)
       const prevWithFreed = await Giveaway.findOneAndUpdate(
         {
           _id: giveaway._id,
           status: 'active',
+          ...atomicTimeGuard,
           'freedSlots.0': { $exists: true },
           slotsClaimed: { $lt: giveaway.totalSlots },
         },
@@ -400,14 +427,14 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
         assignedRank = freed.rank;
         assignedAmount = freed.amount;
         assignedTierLabel = freed.tierLabel;
-        allocatedFromFreedSlot = true;
         newSlotsClaimed = prevWithFreed.slotsClaimed + 1;
       } else {
-        // Allocate the next sequential rank
+        // Atomically allocate the next sequential rank
         const prevDoc = await Giveaway.findOneAndUpdate(
           {
             _id: giveaway._id,
             status: 'active',
+            ...atomicTimeGuard,
             slotsClaimed: { $lt: giveaway.totalSlots },
             nextRank: { $lte: giveaway.totalSlots },
           },
@@ -430,7 +457,12 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
       }
     } else {
       const updatedGiveaway = await Giveaway.findOneAndUpdate(
-        { _id: giveaway._id, status: 'active', slotsClaimed: { $lt: giveaway.totalSlots } },
+        {
+          _id: giveaway._id,
+          status: 'active',
+          ...atomicTimeGuard,
+          slotsClaimed: { $lt: giveaway.totalSlots },
+        },
         { $inc: { slotsClaimed: 1 } },
         { new: true }
       );
@@ -447,11 +479,12 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
       newSlotsClaimed = updatedGiveaway.slotsClaimed;
     }
 
-    if (newSlotsClaimed >= giveaway.totalSlots) {
-      await Giveaway.findByIdAndUpdate(giveaway._id, { status: 'completed' });
-    }
-
     const idempotencyKey = `CLAIM_${giveaway._id}_${normalizedDestination}_${Date.now()}`;
+    const feeBreakdown = calculateTransferFee(
+      assignedAmount,
+      giveaway.currency,
+      (giveaway.chain as 'TRC20' | 'BEP20') || (giveaway.currency === 'USDT' ? 'TRC20' : null)
+    );
 
     let claim;
     try {
@@ -471,7 +504,9 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
         },
         currency: giveaway.currency,
         destination: destinationObj,
-        amount: assignedAmount,
+        amount: feeBreakdown.grossAmount,
+        transferFee: feeBreakdown.transferFee,
+        netAmount: feeBreakdown.netAmount,
         slotRank: assignedRank,
         tierLabel: assignedTierLabel,
         status: 'pending',
@@ -486,39 +521,35 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
 
       await claim.save();
     } catch (dbErr: any) {
-      // Roll back the slot allocation cleanly
+      // Roll back the slot allocation safely without resurrecting cancelled/expired giveaways
+      const rollbackUpdate: any = {
+        $inc: { slotsClaimed: -1 },
+      };
       if (giveaway.payoutMode === 'tiered') {
-        if (allocatedFromFreedSlot) {
-          await Giveaway.findByIdAndUpdate(giveaway._id, {
-            $inc: { slotsClaimed: -1 },
-            $push: {
-              freedSlots: { rank: assignedRank, amount: assignedAmount, tierLabel: assignedTierLabel },
-            },
-            $set: { status: 'active' },
-          });
-        } else {
-          await Giveaway.findByIdAndUpdate(giveaway._id, {
-            $inc: { slotsClaimed: -1 },
-            $push: {
-              freedSlots: { rank: assignedRank, amount: assignedAmount, tierLabel: assignedTierLabel },
-            },
-            $set: { status: 'active' },
-          });
-        }
-      } else {
-        await Giveaway.findByIdAndUpdate(giveaway._id, {
-          $inc: { slotsClaimed: -1 },
-          $set: { status: 'active' },
-        });
+        rollbackUpdate.$push = {
+          freedSlots: { rank: assignedRank, amount: assignedAmount, tierLabel: assignedTierLabel },
+        };
       }
+      await Giveaway.findOneAndUpdate(
+        { _id: giveaway._id, slotsClaimed: { $gt: 0 } },
+        rollbackUpdate
+      );
 
       if (dbErr.code === 11000) {
         return res.status(409).json({
           error:
-            'You have already claimed this giveaway! Each bank account, wallet address, or IP address can only claim once.',
+            'You have already claimed this giveaway! Each bank account, device, phone number, or wallet address can only claim once.',
         });
       }
       throw dbErr;
+    }
+
+    // Mark completed only AFTER claim.save() succeeded, and only if still active & full
+    if (newSlotsClaimed >= giveaway.totalSlots) {
+      await Giveaway.findOneAndUpdate(
+        { _id: giveaway._id, status: 'active', slotsClaimed: { $gte: giveaway.totalSlots } },
+        { $set: { status: 'completed' } }
+      );
     }
 
     await PayoutWorker.enqueuePayout(claim._id.toString());
@@ -529,6 +560,8 @@ export const submitClaim = async (req: Request, res: Response, next: NextFunctio
         id: claim._id,
         status: claim.status,
         amount: claim.amount,
+        transferFee: claim.transferFee ?? 0,
+        netAmount: claim.netAmount ?? claim.amount,
         currency: claim.currency,
         slotRank: claim.slotRank,
         tierLabel: claim.tierLabel,
@@ -690,6 +723,8 @@ export const getClaimStatus = async (req: Request, res: Response, next: NextFunc
         id: claim._id,
         status: claim.status,
         amount: claim.amount,
+        transferFee: claim.transferFee ?? 0,
+        netAmount: claim.netAmount ?? claim.amount,
         currency: claim.currency,
         slotRank: claim.slotRank,
         tierLabel: claim.tierLabel,

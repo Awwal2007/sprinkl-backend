@@ -1,4 +1,5 @@
 import axios from 'axios';
+import crypto from 'crypto';
 import { IUser } from '../models/User';
 
 export interface IBank {
@@ -285,6 +286,113 @@ export class FlutterwaveService {
         };
       }
 
+      throw new Error(msg);
+    }
+  }
+
+  /**
+   * Encrypts a card charge payload with 3DES-ECB using FLUTTERWAVE_ENCRYPTION_KEY
+   * as required by Flutterwave v3 Direct Card Charge API (/v3/charges?type=card).
+   */
+  encryptCardPayload(payload: Record<string, any>): string {
+    const encryptionKey = process.env.FLUTTERWAVE_ENCRYPTION_KEY?.trim();
+    if (!encryptionKey || encryptionKey.length !== 24) {
+      throw new Error(
+        'FLUTTERWAVE_ENCRYPTION_KEY must be a valid 24-character key configured in server .env.'
+      );
+    }
+    const text = JSON.stringify(payload);
+    const cipher = crypto.createCipheriv('des-ede3', Buffer.from(encryptionKey, 'utf8'), null);
+    let encrypted = cipher.update(text, 'utf8', 'base64');
+    encrypted += cipher.final('base64');
+    return encrypted;
+  }
+
+  /**
+   * Initiates or authorizes a Direct Card Charge via POST /v3/charges?type=card
+   */
+  async chargeCard(payload: Record<string, any>): Promise<any> {
+    if (!this.secretKey) {
+      throw new Error('FLUTTERWAVE_SECRET_KEY is not configured.');
+    }
+    const client = this.encryptCardPayload(payload);
+    try {
+      const response = await axios.post(
+        `${this.baseUrl}/charges?type=card`,
+        { client },
+        {
+          headers: {
+            ...this.headers,
+            accept: 'application/json',
+          },
+          timeout: 30000,
+        }
+      );
+      return response.data;
+    } catch (err: any) {
+      const msg =
+        err.response?.data?.message ||
+        err.response?.data?.data?.processor_response ||
+        err.message ||
+        'Card charge request failed';
+      throw new Error(msg);
+    }
+  }
+
+  /**
+   * Validates an OTP-based card charge via POST /v3/validate-charge
+   */
+  async validateCardCharge(flwRef: string, otp: string): Promise<any> {
+    if (!this.secretKey) {
+      throw new Error('FLUTTERWAVE_SECRET_KEY is not configured.');
+    }
+    try {
+      const response = await axios.post(
+        `${this.baseUrl}/validate-charge`,
+        {
+          otp: otp.trim(),
+          flw_ref: flwRef.trim(),
+          type: 'card',
+        },
+        {
+          headers: {
+            ...this.headers,
+            accept: 'application/json',
+          },
+          timeout: 30000,
+        }
+      );
+      return response.data;
+    } catch (err: any) {
+      const msg =
+        err.response?.data?.message ||
+        err.response?.data?.data?.processor_response ||
+        err.message ||
+        'OTP validation failed';
+      throw new Error(msg);
+    }
+  }
+
+  /**
+   * Verifies a Flutterwave transaction by numeric ID or tx_ref
+   */
+  async verifyTransaction(params: { transactionId?: string | number; txRef?: string }): Promise<any> {
+    if (!this.secretKey) {
+      throw new Error('FLUTTERWAVE_SECRET_KEY is not configured.');
+    }
+    try {
+      const url = params.transactionId
+        ? `${this.baseUrl}/transactions/${encodeURIComponent(String(params.transactionId))}/verify`
+        : `${this.baseUrl}/transactions/verify_by_reference?tx_ref=${encodeURIComponent(
+            String(params.txRef || '')
+          )}`;
+      const response = await axios.get(url, {
+        headers: this.headers,
+        timeout: 20000,
+      });
+      return response.data;
+    } catch (err: any) {
+      const msg = err.response?.data?.message || err.message || 'Transaction verification failed';
       throw new Error(msg);
     }
   }

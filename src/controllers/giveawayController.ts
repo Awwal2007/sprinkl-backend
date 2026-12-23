@@ -9,6 +9,7 @@ import Admin from '../models/Admin';
 import LedgerService from '../services/ledgerService';
 import WalletAccount from '../models/WalletAccount';
 import { AuthRequest } from '../middleware/auth';
+import { calculateCreatorPlatformFee } from '../config/fees';
 
 const tierInputSchema = z.object({
   label: z.string().trim().min(1).max(60).optional(),
@@ -95,7 +96,8 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
 
     const isAdmin = Boolean(req.admin);
     const ngnMin = isAdmin ? 100 : 300;
-    const usdtMin = isAdmin ? 0.1 : 0.2;
+    const selectedChain = data.currency === 'USDT' ? (data.chain || 'TRC20') : null;
+    const usdtMin = isAdmin ? 0.1 : (selectedChain === 'TRC20' ? 0.3 : 0.2);
     const factor = data.currency === 'USDT' ? 1000000 : 100;
 
     const validateMinAmount = (amt: number): string | null => {
@@ -110,7 +112,9 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
       if (data.currency === 'USDT' && amt < usdtMin) {
         return isAdmin
           ? 'Minimum payout per winner is $0.10 USDT (admin mode).'
-          : 'Minimum payout per winner is $0.20 USDT to cover blockchain transfer gas.';
+          : selectedChain === 'TRC20'
+          ? 'Minimum payout per winner on TRC-20 is $0.30 USDT (covers $0.20 network fee).'
+          : 'Minimum payout per winner on BEP-20 is $0.20 USDT (covers $0.10 network fee).';
       }
       return null;
     };
@@ -181,39 +185,20 @@ export const createGiveaway = async (req: AuthRequest, res: Response, next: Next
       giftPoolSmallest = amountPerRecipientSmallest * totalSlots;
     }
 
-    // B. Platform Fee & Whale Tier Logic
-    // - New Creator Privilege: First 3 giveaways charged only 2.5% (floor: ₦150 / $0.15 USDT)
-    // - Standard: 5.0% (floor: ₦300 / $0.25 USDT)
-    // - Whale Tier: >= ₦1,000,000 ($1,000 USDT) drops fee to 3.0%, capped at ₦35,000 ($35 USDT max)
+    // B. Lower Creator Platform Fee (since sending/transfer fees are deducted from receiver payouts)
+    // - Promo (first 3 giveaways): 1.0% (floor: ₦50 / $0.05 USDT)
+    // - Standard: 2.0% (floor: ₦100 / $0.10 USDT)
+    // - Whale Tier (>= ₦1,000,000 / $1,000 USDT): 1.5% (capped at ₦15,000 / $15 USDT max)
     const pastGiveawaysCount = await Giveaway.countDocuments({
       host: userId,
       status: { $ne: 'cancelled' },
     }).session(session);
-    const isPromo = pastGiveawaysCount < 3;
-    let feeRate = isPromo ? 0.025 : 0.05;
-    let minFee = 0;
-    let maxFee = Infinity;
-    let isWhaleTier = false;
 
-    if (data.currency === 'NGN' || data.currency === 'AIRTIME') {
-      minFee = isPromo ? 15000 : 30000; // ₦150 promo floor, ₦300 standard floor
-      if (giftPoolSmallest >= 100000000) { // >= ₦1,000,000
-        isWhaleTier = true;
-        feeRate = 0.03;
-        maxFee = 3500000; // Capped at ₦35,000 max
-      }
-    } else {
-      minFee = isPromo ? 150000 : 250000; // $0.15 promo floor, $0.25 standard floor (0.25 USDT)
-      if (giftPoolSmallest >= 1000000000) { // >= $1,000 USDT
-        isWhaleTier = true;
-        feeRate = 0.03;
-        maxFee = 35000000; // Capped at $35 USDT max
-      }
-    }
-
-    let platformFee = Math.round(giftPoolSmallest * feeRate);
-    platformFee = Math.max(minFee, platformFee);
-    platformFee = Math.min(maxFee, platformFee);
+    const { platformFee, feeRate, isPromo, isWhaleTier } = calculateCreatorPlatformFee(
+      giftPoolSmallest,
+      data.currency,
+      pastGiveawaysCount
+    );
     const totalRequired = giftPoolSmallest + platformFee;
 
     // Payout / Payment Threshold Compliance Check (default: ₦500,000 / $500 USDT)

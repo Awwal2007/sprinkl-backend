@@ -69,11 +69,17 @@ export class LedgerService {
     if (isLocalSession) session.startTransaction();
 
     try {
-      const wallet = await this.getOrCreateWallet(params.userId, params.currency, session);
+      await this.getOrCreateWallet(params.userId, params.currency, session);
 
-      wallet.available += params.amount;
-      wallet.version += 1;
-      await wallet.save({ session });
+      // Atomic credit via $inc prevents lost updates under concurrent deposits
+      const wallet = await WalletAccount.findOneAndUpdate(
+        { user: params.userId, currency: params.currency },
+        { $inc: { available: params.amount, version: 1 } },
+        { new: true, session }
+      );
+      if (!wallet) {
+        throw new Error(`Wallet not found for user ${params.userId}`);
+      }
 
       const ledgerEntry = new LedgerEntry({
         user: params.userId,
@@ -255,11 +261,38 @@ export class LedgerService {
     if (isLocalSession) session.startTransaction();
 
     try {
-      const wallet = await this.getOrCreateWallet(params.userId, params.currency, session);
+      // Idempotency guard: never debit the host's reserved pool twice for the same claim
+      const existingDebit = await LedgerEntry.findOne({
+        referenceType: 'Claim',
+        referenceId: params.claimId,
+        type: 'payout',
+        status: 'paid',
+      }).session(session);
+      if (existingDebit) {
+        const currentWallet = await this.getOrCreateWallet(params.userId, params.currency, session);
+        if (isLocalSession) await session.commitTransaction();
+        return currentWallet;
+      }
 
-      wallet.reserved = Math.max(0, wallet.reserved - params.amount);
-      wallet.version += 1;
-      await wallet.save({ session });
+      await this.getOrCreateWallet(params.userId, params.currency, session);
+
+      // Atomic decrement via $inc prevents concurrent payouts from overwriting each other's reserved balance
+      let wallet = await WalletAccount.findOneAndUpdate(
+        { user: params.userId, currency: params.currency, reserved: { $gte: params.amount } },
+        { $inc: { reserved: -params.amount, version: 1 } },
+        { new: true, session }
+      );
+      if (!wallet) {
+        // Fallback clamp to 0 if reserved was already partially drained
+        wallet = await WalletAccount.findOneAndUpdate(
+          { user: params.userId, currency: params.currency },
+          { $set: { reserved: 0 }, $inc: { version: 1 } },
+          { new: true, session }
+        );
+      }
+      if (!wallet) {
+        throw new Error(`Wallet not found for user ${params.userId}`);
+      }
 
       const ledgerEntry = new LedgerEntry({
         user: params.userId,
